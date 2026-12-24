@@ -812,7 +812,7 @@ class TagMoveApp(tk.Tk):
         self._path_row(form, 1, "目标图片库", self.library_var, "选择…", self._choose_library)
         note = ttk.Label(
             form,
-            text="数据库先写入 F 盘缓存，再批量镜像到目标图片库。流程：完整复制 → SHA-256 校验 → 写入缓存库 → 删除原图。",
+            text="复制并校验 SHA-256 → 写入 F 盘缓存并同步数据库 → 删除已校验的原图",
         )
         note.grid(row=2, column=0, columnspan=3, sticky="w", pady=(4, 0))
 
@@ -829,21 +829,25 @@ class TagMoveApp(tk.Tk):
         self.resume_button = ttk.Button(actions, text="恢复中断移动", command=self._start_staging_recovery)
         self.resume_button.pack(side="left", padx=(8, 0))
         ttk.Button(actions, text="打开目标文件夹", command=self._open_library).pack(side="left", padx=(16, 0))
-        ttk.Label(actions, textvariable=self.summary_var).pack(side="right")
 
         info = ttk.Frame(self, padding=(12, 0, 12, 3))
         info.pack(fill="x")
-        ttk.Label(info, textvariable=self.status_var).pack(anchor="w")
+        ttk.Label(info, textvariable=self.summary_var, font="TkHeadingFont").pack(side="right", padx=(12, 0))
+        status = ttk.Label(info, textvariable=self.status_var, justify="left", width=1)
+        status.pack(side="left", fill="x", expand=True)
+        status.bind("<Configure>", lambda event: status.configure(wraplength=max(1, event.width - 6)))
 
         progress_info = ttk.Frame(self, padding=(12, 0, 12, 3))
         progress_info.pack(fill="x")
         ttk.Label(progress_info, textvariable=self.phase_var).pack(side="left")
-        self.progress = ttk.Progressbar(progress_info, mode="determinate", length=340)
-        self.progress.pack(side="right")
+        self.progress = ttk.Progressbar(progress_info, mode="determinate")
+        self.progress.pack(side="right", fill="x", expand=True, padx=(16, 0))
 
         result_info = ttk.Frame(self, padding=(12, 0, 12, 6))
         result_info.pack(fill="x")
-        ttk.Label(result_info, textvariable=self.result_var).pack(anchor="w")
+        result = ttk.Label(result_info, textvariable=self.result_var, justify="left")
+        result.pack(fill="x")
+        result_info.bind("<Configure>", lambda event: result.configure(wraplength=max(1, event.width - 32)))
 
         table_frame = ttk.Frame(self, padding=(12, 0, 12, 12))
         table_frame.pack(fill="both", expand=True)
@@ -854,13 +858,20 @@ class TagMoveApp(tk.Tk):
             "destination": "目标文件", "note": "说明",
         }
         widths = {"state": 120, "source": 240, "category": 120, "tags": 230, "destination": 310, "note": 240}
+        minimum = {"state": 105, "source": 160, "category": 100, "tags": 170, "destination": 245, "note": 185}
         for column in columns:
             self.table.heading(column, text=labels[column])
-            self.table.column(column, width=widths[column], anchor="w")
+            self.table.column(column, width=widths[column], minwidth=minimum[column], anchor="w")
+        for state in ("source_missing", "destination_conflict", "staging_source_missing", "staging_conflict"):
+            self.table.tag_configure(state, foreground="#992f26")
         scrollbar = ttk.Scrollbar(table_frame, orient="vertical", command=self.table.yview)
-        self.table.configure(yscrollcommand=scrollbar.set)
-        self.table.pack(side="left", fill="both", expand=True)
-        scrollbar.pack(side="right", fill="y")
+        horizontal = ttk.Scrollbar(table_frame, orient="horizontal", command=self.table.xview)
+        self.table.configure(yscrollcommand=scrollbar.set, xscrollcommand=horizontal.set)
+        table_frame.columnconfigure(0, weight=1)
+        table_frame.rowconfigure(0, weight=1)
+        self.table.grid(row=0, column=0, sticky="nsew")
+        scrollbar.grid(row=0, column=1, sticky="ns")
+        horizontal.grid(row=1, column=0, sticky="ew")
 
     def _path_row(self, parent: ttk.Frame, row: int, label: str, variable: tk.StringVar, button: str, command: callable) -> None:
         ttk.Label(parent, text=label).grid(row=row, column=0, sticky="w", padx=(0, 8), pady=4)
@@ -1075,7 +1086,7 @@ class TagMoveApp(tk.Tk):
             self.table.insert("", "end", values=(
                 labels.get(plan.state, plan.state), plan.entry.source.name, category_folder(plan.entry.category),
                 "、".join(plan.entry.tags[:4]), str(plan.destination or ""), plan.note,
-            ))
+            ), tags=(plan.state,))
 
     def _poll_events(self) -> None:
         try:

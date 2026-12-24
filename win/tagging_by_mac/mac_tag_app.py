@@ -93,27 +93,27 @@ class MacTagApp(tk.Tk):
         ttk.Label(form, text="例如 http://192.168.1.23:8787").grid(row=2, column=2, sticky="w", padx=(8, 0))
         ttk.Label(form, text="API key").grid(row=3, column=0, sticky="w", padx=(0, 8), pady=4)
         ttk.Entry(form, textvariable=self.key_var, show="●").grid(row=3, column=1, sticky="ew", pady=4)
-        ttk.Label(form, text="只存在本次运行内存，不会写入报告或配置文件").grid(row=3, column=2, sticky="w", padx=(8, 0))
+        ttk.Label(form, text="密钥仅在本次运行中使用").grid(row=3, column=2, sticky="w", padx=(8, 0))
 
         limits = ttk.Frame(form)
-        limits.grid(row=4, column=0, columnspan=3, sticky="ew", pady=(6, 0))
-        ttk.Label(limits, text="最多处理图片数：").pack(side="left")
-        ttk.Entry(limits, textvariable=self.limit_var, width=9).pack(side="left", padx=(4, 16))
-        ttk.Label(limits, text="留空=全部").pack(side="left")
-        ttk.Label(limits, text="最长运行时间（分钟）：").pack(side="left", padx=(22, 0))
-        ttk.Entry(limits, textvariable=self.duration_var, width=9).pack(side="left", padx=(4, 16))
-        ttk.Label(limits, text="留空=不限；暂停期间不计时").pack(side="left")
+        limits.grid(row=6, column=0, columnspan=3, sticky="ew", pady=(8, 0))
+        ttk.Label(limits, text="最多处理").pack(side="left")
+        ttk.Entry(limits, textvariable=self.limit_var, width=9).pack(side="left", padx=4)
+        ttk.Label(limits, text="张").pack(side="left")
+        ttk.Label(limits, text="最长运行").pack(side="left", padx=(18, 0))
+        ttk.Entry(limits, textvariable=self.duration_var, width=9).pack(side="left", padx=4)
+        ttk.Label(limits, text="分钟（两项均可留空，暂停不计时）").pack(side="left")
         batch_actions = ttk.Frame(limits)
         batch_actions.pack(side="right")
         self.start_button = ttk.Button(batch_actions, text="开始批量打 Tag", command=self._start_tagging)
         self.start_button.pack(side="left")
-        self.pause_button = ttk.Button(batch_actions, text="暂停", command=self._toggle_pause, state="disabled")
+        self.pause_button = ttk.Button(batch_actions, text="暂停", width=7, command=self._toggle_pause, state="disabled")
         self.pause_button.pack(side="left", padx=(8, 0))
-        self.cancel_button = ttk.Button(batch_actions, text="停止", command=self._cancel, state="disabled")
+        self.cancel_button = ttk.Button(batch_actions, text="停止", width=7, command=self._cancel, state="disabled")
         self.cancel_button.pack(side="left", padx=(8, 0))
 
         actions = ttk.Frame(form)
-        actions.grid(row=5, column=0, columnspan=3, sticky="ew", pady=(10, 0))
+        actions.grid(row=4, column=0, columnspan=3, sticky="ew", pady=(6, 0))
         self.health_button = ttk.Button(actions, text="检查联通", command=self._start_health)
         self.health_button.pack(side="left")
         self.models_button = ttk.Button(actions, text="读取模型", command=self._start_models)
@@ -123,18 +123,21 @@ class MacTagApp(tk.Tk):
         self.preset_box.pack(side="left", padx=(4, 0))
         self.switch_button = ttk.Button(actions, text="切换模型", command=self._start_switch, state="disabled")
         self.switch_button.pack(side="left", padx=(6, 0))
-        ttk.Checkbutton(actions, text="递归扫描子文件夹", variable=self.recursive_var).pack(side="left", padx=(20, 0))
-        self.count_button = ttk.Button(actions, text="统计图片数量", command=self._start_count)
+        ttk.Button(actions, text="读取配置…", command=self._load_config).pack(side="right")
+        ttk.Button(actions, text="保存配置…", command=self._save_config).pack(side="right", padx=(0, 6))
+
+        checks = ttk.Frame(form)
+        checks.grid(row=5, column=0, columnspan=3, sticky="ew", pady=(8, 0))
+        ttk.Checkbutton(checks, text="递归扫描子文件夹", variable=self.recursive_var).pack(side="left")
+        self.count_button = ttk.Button(checks, text="统计图片数量", command=self._start_count)
         self.count_button.pack(side="left", padx=(8, 0))
-        ttk.Label(actions, textvariable=self.folder_count_var).pack(side="left", padx=(6, 0))
-        self.completed_check_button = ttk.Button(actions, text="检查已完成 Tag", command=self._start_completed_check)
+        ttk.Label(checks, textvariable=self.folder_count_var).pack(side="left", padx=(6, 0))
+        self.completed_check_button = ttk.Button(checks, text="检查已完成 Tag", command=self._start_completed_check)
         self.completed_check_button.pack(side="left", padx=(12, 0))
-        ttk.Label(actions, textvariable=self.tag_check_var).pack(side="left", padx=(6, 0))
-        ttk.Button(actions, text="保存配置…", command=self._save_config).pack(side="left", padx=(16, 0))
-        ttk.Button(actions, text="读取配置…", command=self._load_config).pack(side="left", padx=(6, 0))
+        ttk.Label(checks, textvariable=self.tag_check_var).pack(side="left", padx=(6, 0))
 
         shortcuts = ttk.Frame(form)
-        shortcuts.grid(row=6, column=0, columnspan=3, sticky="ew", pady=(8, 0))
+        shortcuts.grid(row=7, column=0, columnspan=3, sticky="ew", pady=(8, 0))
         ttk.Checkbutton(shortcuts, text="跳过已完成 Tag 的图片", variable=self.skip_completed_var).pack(side="left")
         ttk.Label(shortcuts, text="每批图片数").pack(side="left", padx=(18, 4))
         ttk.Combobox(shortcuts, textvariable=self.batch_size_var,
@@ -149,13 +152,15 @@ class MacTagApp(tk.Tk):
 
         info = ttk.Frame(self, padding=(12, 0, 12, 6))
         info.pack(fill="x")
-        ttk.Label(info, textvariable=self.status_var).pack(side="left")
-        self.progress = ttk.Progressbar(info, mode="determinate", length=300)
-        self.progress.pack(side="right")
+        status = ttk.Label(info, textvariable=self.status_var, justify="left")
+        status.pack(fill="x")
+        info.bind("<Configure>", lambda event: status.configure(wraplength=max(1, event.width - 32)))
+        self.progress = ttk.Progressbar(info, mode="determinate")
+        self.progress.pack(fill="x", pady=(5, 0))
 
         timing = ttk.Frame(self, padding=(12, 0, 12, 6))
         timing.pack(fill="x")
-        ttk.Label(timing, textvariable=self.elapsed_var).pack(side="left")
+        ttk.Label(timing, textvariable=self.elapsed_var, font="TkHeadingFont").pack(side="left")
         ttk.Label(timing, textvariable=self.finish_time_var).pack(side="left", padx=(22, 0))
 
         table_frame = ttk.Frame(self, padding=(12, 0, 12, 12))
@@ -164,14 +169,21 @@ class MacTagApp(tk.Tk):
         self.table = ttk.Treeview(table_frame, columns=columns, show="headings")
         labels = {"file": "文件", "status": "状态", "category": "主类别", "tags": "Tags", "character": "角色候选（≥0.80）", "summary": "摘要", "seconds": "耗时"}
         widths = {"file": 260, "status": 76, "category": 130, "tags": 250, "character": 150, "summary": 300, "seconds": 70}
+        minimum = {"file": 160, "status": 66, "category": 122, "tags": 176, "character": 146, "summary": 212, "seconds": 68}
         for column in columns:
             self.table.heading(column, text=labels[column])
-            self.table.column(column, width=widths[column], anchor="w")
+            self.table.column(column, width=widths[column], minwidth=minimum[column],
+                              anchor="e" if column == "seconds" else "w")
+        self.table.tag_configure("error", foreground="#992f26")
         scrollbar = ttk.Scrollbar(table_frame, orient="vertical", command=self.table.yview)
-        self.table.configure(yscrollcommand=scrollbar.set)
+        horizontal = ttk.Scrollbar(table_frame, orient="horizontal", command=self.table.xview)
+        self.table.configure(yscrollcommand=scrollbar.set, xscrollcommand=horizontal.set)
+        table_frame.columnconfigure(0, weight=1)
+        table_frame.rowconfigure(0, weight=1)
         self.table.bind("<Double-1>", lambda _event: self._open_selected_photo())
-        self.table.pack(side="left", fill="both", expand=True)
-        scrollbar.pack(side="right", fill="y")
+        self.table.grid(row=0, column=0, sticky="nsew")
+        scrollbar.grid(row=0, column=1, sticky="ns")
+        horizontal.grid(row=1, column=0, sticky="ew")
 
     def _row(self, parent: ttk.Frame, row: int, label: str, variable: tk.StringVar, command: callable) -> None:
         ttk.Label(parent, text=label).grid(row=row, column=0, sticky="w", padx=(0, 8), pady=4)
@@ -519,7 +531,7 @@ class MacTagApp(tk.Tk):
             Path(record.source).name, "完成" if record.status == "success" else "失败", record.category,
             "、".join(record.tags or []), record.auto_character, record.summary,
             f"{record.elapsed_seconds:.1f}s",
-        ))
+        ), tags=("error",) if record.status != "success" else ())
         self.records_by_item[item] = record
 
     def _selected_record(self) -> TagRecord | None:
