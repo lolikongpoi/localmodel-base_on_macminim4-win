@@ -8,9 +8,11 @@ import queue
 import re
 import shutil
 import sqlite3
+import tempfile
 import threading
 import time
 import tkinter as tk
+from typing import Tuple
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -291,9 +293,10 @@ def find_fully_archived_reports(
             incomplete_or_invalid += 1
             continue
         try:
+            _report_files(report_dir)
             with report_csv.open("r", encoding="utf-8-sig", newline="") as handle:
                 rows = list(csv.DictReader(handle))
-        except (OSError, UnicodeError, csv.Error):
+        except (OSError, ValueError, csv.Error):
             incomplete_or_invalid += 1
             continue
 
@@ -314,6 +317,16 @@ def find_fully_archived_reports(
     return candidates, incomplete_or_invalid, not_fully_archived
 
 
+def _report_files(directory: Path) -> list[Path]:
+    allowed = {"image_tags.csv", "image_tags.jsonl", "run_summary.json"}
+    files = list(directory.iterdir())
+    if not {"image_tags.csv", "run_summary.json"} <= {path.name for path in files}:
+        raise ValueError("报告已变化，未清理")
+    if any(path.name not in allowed or path.is_symlink() or not path.is_file() for path in files):
+        raise ValueError("报告目录含其他文件，已保留整个目录")
+    return files
+
+
 def delete_archived_reports(
     report_root: Path, plans: list[ReportCleanupPlan], emit: callable,
 ) -> tuple[list[ReportCleanupPlan], list[tuple[ReportCleanupPlan, str]]]:
@@ -324,10 +337,12 @@ def delete_archived_reports(
     total = len(plans)
     for index, plan in enumerate(plans, start=1):
         try:
-            if plan.report_dir.resolve().parent != root:
+            if plan.report_dir.is_symlink() or plan.report_dir.resolve().parent != root:
                 raise ValueError("报告目录不在所选报告根目录下")
             emit("cleanup_delete", (index, total, plan))
-            shutil.rmtree(plan.report_dir)
+            for path in _report_files(plan.report_dir):
+                path.unlink()
+            plan.report_dir.rmdir()
             deleted.append(plan)
         except (OSError, ValueError) as exc:
             failed.append((plan, str(exc)))
@@ -417,11 +432,34 @@ def file_sha256(path: Path) -> str:
     return digest.hexdigest()
 
 
-def verify_copy(source: Path, copied: Path) -> None:
-    if not copied.is_file() or copied.stat().st_size != source.stat().st_size:
+FileStamp = Tuple[int, int, int, int]
+
+
+def _file_stamp(path: Path) -> FileStamp:
+    stat = path.stat()
+    return stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns
+
+
+def verify_copy(source: Path, copied: Path) -> tuple[FileStamp, FileStamp]:
+    if copied.is_symlink() or not copied.is_file():
+        raise TransferError(f"副本不是普通文件：{copied}")
+    stamps = _file_stamp(source), _file_stamp(copied)
+    if stamps[0][2] != stamps[1][2]:
         raise TransferError(f"复制校验失败：{source.name} 的文件大小不一致")
     if file_sha256(source) != file_sha256(copied):
         raise TransferError(f"复制校验失败：{source.name} 的 SHA-256 不一致")
+    if stamps != (_file_stamp(source), _file_stamp(copied)):
+        raise TransferError(f"校验期间文件已变化：{source.name}")
+    return stamps
+
+
+def _delete_verified_source(plan: MovePlan, stamps: tuple[FileStamp, FileStamp]) -> None:
+    # 同一卷内从暂存区改名后，文件标识、大小和修改时间应保持不变。
+    source, target = plan.entry.source, plan.destination
+    if (target is None or target.is_symlink() or
+            stamps != (_file_stamp(source), _file_stamp(target))):
+        raise OSError("原图或目标文件在校验后发生变化，已保留原图")
+    source.unlink()
 
 
 def open_database(db_path: Path) -> sqlite3.Connection:
@@ -600,8 +638,10 @@ def execute_safe_move(
         }
 
     library_root.mkdir(parents=True, exist_ok=True)
-    run_id = datetime.now().strftime("%Y%m%d_%H%M%S")
-    staging_root = library_root / STAGING_DIR_NAME / run_id
+    staging_parent = library_root / STAGING_DIR_NAME
+    staging_parent.mkdir(exist_ok=True)
+    staging_root = Path(tempfile.mkdtemp(prefix=datetime.now().strftime("%Y%m%d_%H%M%S_"), dir=staging_parent))
+    stamps = {}
     staged: dict[MovePlan, Path] = {}
     verified: list[MovePlan] = []
     copy_failures: list[CopyFailure] = []
@@ -612,11 +652,11 @@ def execute_safe_move(
             stage_path = staging_root / plan.destination.relative_to(library_root)
             try:
                 if plan.state == "recovery":
-                    verify_copy(plan.entry.source, plan.destination)
+                    stamps[plan] = verify_copy(plan.entry.source, plan.destination)
                 else:
                     stage_path.parent.mkdir(parents=True, exist_ok=True)
                     shutil.copy2(plan.entry.source, stage_path)
-                    verify_copy(plan.entry.source, stage_path)
+                    stamps[plan] = verify_copy(plan.entry.source, stage_path)
                     staged[plan] = stage_path
                 verified.append(plan)
             except (OSError, TransferError) as exc:
@@ -665,7 +705,7 @@ def execute_safe_move(
             for index, plan in enumerate(verified, start=1):
                 emit("delete", (index, len(verified), plan))
                 try:
-                    plan.entry.source.unlink()
+                    _delete_verified_source(plan, stamps[plan])
                 except OSError as exc:
                     message = str(exc)
                     set_move_status(connection, plan, "copied_verified", message)
@@ -718,6 +758,7 @@ def execute_staging_recovery(
     staging_root = library_root / STAGING_DIR_NAME
     verified: list[MovePlan] = []
     failures: list[CopyFailure] = []
+    stamps = {}
     for index, plan in enumerate(workable, start=1):
         assert plan.staged_path is not None
         emit("recover_verify", (index, len(workable), plan))
@@ -726,7 +767,7 @@ def execute_staging_recovery(
                 raise TransferError("暂存副本不在 .tag_move_staging 目录内")
             if not plan.entry.source.is_file():
                 raise TransferError("原图已不存在，无法重新校验暂存副本")
-            verify_copy(plan.entry.source, plan.staged_path)
+            stamps[plan] = verify_copy(plan.entry.source, plan.staged_path)
             verified.append(plan)
         except (OSError, TransferError) as exc:
             failures.append(CopyFailure(plan, str(exc)))
@@ -759,7 +800,7 @@ def execute_staging_recovery(
             for index, plan in enumerate(verified, start=1):
                 emit("recover_delete", (index, len(verified), plan))
                 try:
-                    plan.entry.source.unlink()
+                    _delete_verified_source(plan, stamps[plan])
                 except OSError as exc:
                     message = str(exc)
                     set_move_status(connection, plan, "copied_verified", message)
@@ -793,6 +834,7 @@ class TagMoveApp(tk.Tk):
         self.events: queue.Queue[tuple[str, object]] = queue.Queue()
         self.copy_failure_decisions: queue.Queue[bool] | None = None
         self.plans: list[MovePlan] = []
+        self.plan_roots: tuple[Path, Path] | None = None
         self.busy = False
         self._build_ui()
         self.after(100, self._poll_events)
@@ -904,15 +946,20 @@ class TagMoveApp(tk.Tk):
         self.cleanup_button.configure(state="disabled" if busy else "normal")
         self.resume_button.configure(state="disabled" if busy else "normal")
 
+    def _current_roots(self) -> tuple[Path, Path] | None:
+        reports = self.report_var.get().strip()
+        library = self.library_var.get().strip()
+        return (Path(reports), Path(library)) if reports and library else None
+
     def _start_scan(self) -> None:
         if self.busy:
             return
         report_root = Path(self.report_var.get().strip())
         library_root = Path(self.library_var.get().strip())
-        if not report_root.is_dir():
+        if not self.report_var.get().strip() or not report_root.is_dir():
             messagebox.showerror("无法扫描", "请选择有效的 Tag 报告目录。")
             return
-        if not str(library_root):
+        if not self.library_var.get().strip():
             messagebox.showerror("无法扫描", "请填写目标图片库目录。")
             return
         self._set_busy(True)
@@ -922,7 +969,7 @@ class TagMoveApp(tk.Tk):
         def worker() -> None:
             try:
                 entries = load_latest_successful_tags(report_root)
-                self.events.put(("scan_finished", make_plans(entries, library_root)))
+                self.events.put(("scan_finished", ((report_root, library_root), make_plans(entries, library_root))))
             except Exception as exc:
                 self.events.put(("error", f"扫描失败：{exc}"))
 
@@ -931,6 +978,9 @@ class TagMoveApp(tk.Tk):
     def _start_move(self) -> None:
         if self.busy:
             return
+        if not self.plan_roots or self._current_roots() != self.plan_roots:
+            messagebox.showerror("无法移动", "报告目录或目标图片库已变化，请重新扫描。")
+            return
         workable = [plan for plan in self.plans if plan.state in {"ready", "recovery"}]
         if not workable:
             messagebox.showinfo("没有可移动的文件", "当前计划中没有可安全移动的图片。")
@@ -938,7 +988,7 @@ class TagMoveApp(tk.Tk):
         warning = (
             f"将处理 {len(workable)} 张图片。\n\n"
             "程序会先完整复制并以 SHA-256 校验所有文件，再写入 image_tags.db，最后删除原图。\n"
-            "复制或校验任意一张失败时，程序不会删除任何原图。\n\n"
+            "如有失败，可以取消整批，或确认跳过失败项并仅移动校验通过的图片。\n\n"
             "确认后，原图将在全部复制验证完成后被删除。是否继续？"
         )
         if not messagebox.askyesno("确认安全移动", warning, icon="warning"):
@@ -974,7 +1024,7 @@ class TagMoveApp(tk.Tk):
         if self.busy:
             return
         library_root = Path(self.library_var.get().strip())
-        if not str(library_root):
+        if not self.library_var.get().strip():
             messagebox.showerror("无法更新", "请填写目标图片库目录。")
             return
         self._set_busy(True)
@@ -994,8 +1044,11 @@ class TagMoveApp(tk.Tk):
             return
         report_root = Path(self.report_var.get().strip())
         library_root = Path(self.library_var.get().strip())
-        if not report_root.is_dir():
+        if not self.report_var.get().strip() or not report_root.is_dir():
             messagebox.showerror("无法恢复", "请选择有效的 Tag 报告目录，用于确认每个暂存副本的原图与标签。")
+            return
+        if not self.library_var.get().strip():
+            messagebox.showerror("无法恢复", "请填写目标图片库目录。")
             return
         if not (library_root / STAGING_DIR_NAME).is_dir():
             messagebox.showinfo("没有暂存任务", f"未找到暂存目录：\n{library_root / STAGING_DIR_NAME}")
@@ -1005,7 +1058,8 @@ class TagMoveApp(tk.Tk):
         self.phase_var.set("恢复中断移动：正在核对副本、原图与目标路径")
         def worker() -> None:
             try:
-                self.events.put(("staging_recovery_scanned", load_staging_recovery_plans(report_root, library_root)))
+                result = load_staging_recovery_plans(report_root, library_root)
+                self.events.put(("staging_recovery_scanned", ((report_root, library_root), result)))
             except Exception as exc:
                 self.events.put(("error", f"扫描暂存任务失败：{exc}"))
         threading.Thread(target=worker, daemon=True).start()
@@ -1035,10 +1089,10 @@ class TagMoveApp(tk.Tk):
             return
         report_root = Path(self.report_var.get().strip())
         library_root = Path(self.library_var.get().strip())
-        if not report_root.is_dir():
+        if not self.report_var.get().strip() or not report_root.is_dir():
             messagebox.showerror("无法清理", "请选择有效的 Tag 报告目录。")
             return
-        if not str(library_root):
+        if not self.library_var.get().strip():
             messagebox.showerror("无法清理", "请填写目标图片库目录，用于核验已移动状态。")
             return
         self._set_busy(True)
@@ -1092,6 +1146,14 @@ class TagMoveApp(tk.Tk):
         try:
             while True:
                 kind, payload = self.events.get_nowait()
+                if kind in {"scan_finished", "staging_recovery_scanned"}:
+                    roots, payload = payload
+                    if self._current_roots() != roots:
+                        self.status_var.set("目录已变化，已忽略旧扫描结果，请重新扫描。")
+                        self.phase_var.set("等待重新扫描")
+                        self._set_busy(False)
+                        continue
+                    self.plan_roots = roots
                 if kind == "scan_finished":
                     self.plans = payload
                     self._fill_table()
@@ -1178,19 +1240,17 @@ class TagMoveApp(tk.Tk):
                     )
                     self.phase_var.set(f"移动进度：全部阶段完成（{result['moved']} 张已移动）")
                     if result["csv_error"]:
-                        self.result_var.set(
-                            f"结果：图片移动完成，但 CSV 导出失败。SQLite 数据库仍可用：{database_path(Path(self.library_var.get().strip()))}"
-                        )
+                        self.result_var.set(f"结果：已移动 {result['moved']} 张。{result['csv_error']}")
                     else:
                         self.result_var.set(
                             f"结果：已完成 {result['moved']} 张，跳过失败 {len(skipped)} 张；"
                             f"CSV 标签清单：{result['csv_path']}"
                         )
-                    if failed:
+                    if failed or result["csv_error"]:
                         details = "\n".join(f"{plan.entry.source.name}：{error}" for plan, error in failed[:10])
                         messagebox.showwarning(
-                            "复制已完成，但部分原图未删除",
-                            f"已移动 {result['moved']} 张。\n{len(failed)} 张原图删除失败，数据库已保留 copied_verified 状态。\n\n{details}",
+                            "移动结束，仍有项目待处理",
+                            f"已移动 {result['moved']} 张。原图未删除 {len(failed)} 张。\n{result['csv_error']}\n{details}",
                         )
                     else:
                         messagebox.showinfo(

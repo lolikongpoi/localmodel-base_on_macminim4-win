@@ -196,13 +196,27 @@ def save_as_png(source: Path, destination: Path) -> None:
 def write_report(items: list[ClassifiedFile], output: Path, action: str) -> Path:
     reports = output / "报告"
     reports.mkdir(parents=True, exist_ok=True)
-    report = reports / f"预分类清单_{datetime.now():%Y%m%d_%H%M%S}.csv"
-    with report.open("w", newline="", encoding="utf-8-sig") as handle:
+    stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+    report = reports / f"预分类清单_{stamp}.csv"
+    try:
+        stream = report.open("x", newline="", encoding="utf-8-sig")
+    except FileExistsError:
+        report = reports / f"预分类清单_{stamp}_{time.time_ns()}.csv"
+        stream = report.open("x", newline="", encoding="utf-8-sig")
+    with stream as handle:
         writer = csv.writer(handle)
         writer.writerow(["源文件", "类别", "文件大小(B)", "宽", "高", "格式", "无后缀转PNG", "说明", "操作"])
         for item in items:
             writer.writerow([item.source, item.category, item.size_bytes, item.width or "", item.height or "", item.image_format, "是" if item.needs_png_conversion else "否", item.note, item.operation or action])
     return report
+
+
+def validate_folders(source: Path, output: Path) -> None:
+    if not source.is_dir():
+        raise ValueError("请选择一个存在的 QQ 图片缓存文件夹。")
+    resolved_source, resolved_output = source.resolve(), output.resolve()
+    if resolved_source == resolved_output or resolved_source in resolved_output.parents:
+        raise ValueError("输出位置不能是源目录或其子目录，以免再次处理分类结果。")
 
 
 def run_preclassification(
@@ -218,21 +232,29 @@ def run_preclassification(
     only_gif: bool = False,
     max_images: int | None = None,
 ) -> tuple[list[ClassifiedFile], Path, bool]:
+    validate_folders(source, output)
     if only_gif and action != "move":
         raise ValueError("只移动 GIF 只能用于移动模式")
     if max_images is not None and max_images < 1:
         raise ValueError("最多处理数量必须是正整数")
     detect_gif = separate_gif or only_gif
-    paths = list(iter_candidates(source, recursive, scan_all_files=detect_gif))
+    def can_continue() -> bool:
+        while resume_event is not None and not resume_event.wait(0.2):
+            if stop_event is not None and stop_event.is_set():
+                return False
+        return stop_event is None or not stop_event.is_set()
+
+    paths = []
+    for path in iter_candidates(source, recursive, scan_all_files=detect_gif):
+        if not can_continue():
+            break
+        paths.append(path)
     items: list[ClassifiedFile] = []
     total = len(paths)
     counted = 0
     for index, path in enumerate(paths, 1):
         # Controls take effect between files, so a copied/converted file is never left half-written.
-        while resume_event is not None and not resume_event.wait(0.2):
-            if stop_event is not None and stop_event.is_set():
-                break
-        if stop_event is not None and stop_event.is_set():
+        if not can_continue():
             break
         gif_info = read_gif_info(path) if detect_gif else None
         if gif_info is not None:
@@ -243,9 +265,15 @@ def run_preclassification(
         else:
             item = classify(path)
         if action != "preview":
-            if gif_info is None and discard_small and action == "move" and item.size_bytes <= MIN_SIZE:
-                path.unlink()
-                item = replace(item, operation="删除（≤10KB）")
+            if item.category == "99_无法读取" and item.size_bytes == 0:
+                # stat 失败时 classify 用 0 占位，不能据此判为小文件。
+                item = replace(item, operation="跳过（无法确认大小）")
+            elif gif_info is None and discard_small and action == "move" and item.size_bytes <= MIN_SIZE:
+                if path.stat().st_size != item.size_bytes:
+                    item = replace(item, operation="跳过（文件大小已变化）")
+                else:
+                    path.unlink()
+                    item = replace(item, operation="删除（≤10KB）")
             else:
                 target_folder = output / item.category
                 target_folder.mkdir(parents=True, exist_ok=True)
@@ -316,6 +344,7 @@ class PreclassifierApp:
         self.stop_event = threading.Event()
         self.started_at: datetime | None = None
         self.started_monotonic: float | None = None
+        self.timer_id: str | None = None
         self.pause_started_monotonic: float | None = None
         self.paused_seconds = 0.0
         self.current_done = 0
@@ -417,11 +446,12 @@ class PreclassifierApp:
             return
         source = Path(self.source_var.get().strip())
         output = Path(self.output_var.get().strip())
-        if not source.is_dir():
-            messagebox.showerror("文件夹不存在", "请选择一个存在的 QQ 图片缓存文件夹。")
-            return
-        if source.resolve() == output.resolve() or source in output.parents:
-            messagebox.showerror("输出位置不安全", "输出文件夹不能是缓存文件夹本身或其上级文件夹。")
+        try:
+            if not self.source_var.get().strip() or not self.output_var.get().strip():
+                raise ValueError("请选择源目录和输出位置。")
+            validate_folders(source, output)
+        except (OSError, ValueError) as exc:
+            messagebox.showerror("目录无效", str(exc))
             return
         raw_limit = self.max_images_var.get().strip()
         try:
@@ -543,6 +573,7 @@ class PreclassifierApp:
                     self.pause_button.configure(state="disabled", text="暂停")
                     self.stop_button.configure(state="disabled")
                     self.status_var.set("处理失败")
+                    self._refresh_timing(final=True)
                     messagebox.showerror("处理失败", str(payload))
         except queue.Empty:
             pass
@@ -555,17 +586,22 @@ class PreclassifierApp:
         paused_now = now - self.pause_started_monotonic if self.pause_started_monotonic is not None else 0.0
         active_elapsed = max(0.0, now - self.started_monotonic - self.paused_seconds - paused_now)
         text = f"已用时间：{format_duration(active_elapsed)}"
-        if self.current_done > 0 and self.current_total >= self.current_done:
+        if not final and self.current_done > 0 and self.current_total >= self.current_done:
             remaining_seconds = active_elapsed / self.current_done * (self.current_total - self.current_done)
             completion = datetime.now() + timedelta(seconds=remaining_seconds)
             text += f"；预计完成：{completion:%H:%M:%S}；剩余：{format_duration(remaining_seconds)}"
         else:
             text += "；预计完成：正在扫描…"
-        if self.paused:
+        if self.paused and not final:
             text += "（已暂停）"
         self.time_var.set(text)
-        if self.running and not final:
-            self.root.after(500, self._refresh_timing)
+        if final:
+            self.started_monotonic = None
+            if self.timer_id is not None:
+                self.root.after_cancel(self.timer_id)
+                self.timer_id = None
+        elif self.running:
+            self.timer_id = self.root.after(500, self._refresh_timing)
 
 
 def parse_args() -> argparse.Namespace:
@@ -589,8 +625,10 @@ def main() -> None:
         PreclassifierApp(root)
         root.mainloop()
         return
-    if not args.source.is_dir():
-        raise SystemExit(f"缓存文件夹不存在：{args.source}")
+    try:
+        validate_folders(args.source, args.output)
+    except (OSError, ValueError) as exc:
+        raise SystemExit(str(exc)) from exc
     if args.discard_small and args.action != "move":
         raise SystemExit("--discard-small 只能与 --action move 一起使用")
     if args.only_gif and args.action != "move":

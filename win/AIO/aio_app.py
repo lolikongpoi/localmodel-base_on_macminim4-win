@@ -59,6 +59,7 @@ class AioApp(tk.Tk):
         self.events: queue.Queue[tuple[str, object]] = queue.Queue()
         self.archive_module: ModuleType | None = None
         self.auto_busy = False
+        self.monitor_revision = 0
         self.last_move_at = time.monotonic()
         self.monitor_started_at = time.monotonic()
         self._build_ui()
@@ -177,7 +178,7 @@ class AioApp(tk.Tk):
         report_root = Path(self.report_var.get().strip())
         library_value = self.library_var.get().strip()
         library_root = Path(library_value)
-        if not report_root.is_dir():
+        if not self.report_var.get().strip() or not report_root.is_dir():
             raise ValueError("请选择有效的 Mac Tag 报告目录")
         if not library_value:
             raise ValueError("请填写目标图片库目录")
@@ -190,9 +191,10 @@ class AioApp(tk.Tk):
     def _toggle_auto(self) -> None:
         if self.auto_enabled.get():
             self.auto_enabled.set(False)
+            self.monitor_revision += 1
             self.auto_button.configure(text="开启自动归档")
             self.condition_var.set("自动归档已暂停")
-            self._write_log("自动归档已暂停；不会再自动移动图片。")
+            self._write_log("自动归档已暂停，不再启动新批次。已开始的移动会继续完成。")
             return
         try:
             self._auto_settings()
@@ -207,6 +209,7 @@ class AioApp(tk.Tk):
         if not messagebox.askyesno("确认开启自动归档", warning, icon="warning"):
             return
         self.auto_enabled.set(True)
+        self.monitor_revision += 1
         self.auto_button.configure(text="暂停自动归档")
         self.last_move_at = time.monotonic()
         self.monitor_started_at = self.last_move_at
@@ -223,14 +226,14 @@ class AioApp(tk.Tk):
         except ValueError as exc:
             messagebox.showerror("无法检查", str(exc))
             return
-        self._start_check("手动检查", force=False)
+        self._start_check("手动检查")
 
     def _monitor_tick(self) -> None:
         if self.auto_enabled.get() and not self.auto_busy:
             self._start_check("定时检查")
         self.after(1000, self._monitor_tick)
 
-    def _start_check(self, reason: str, force: bool = False) -> None:
+    def _start_check(self, reason: str) -> None:
         if self.auto_busy:
             return
         try:
@@ -243,6 +246,10 @@ class AioApp(tk.Tk):
                 self._write_log(f"自动归档已停止：{exc}")
             return
         self.auto_busy = True
+        revision = self.monitor_revision
+        settings = self._config_data()
+        enabled = self.auto_enabled.get()
+        last_move_at = self.last_move_at
 
         def worker() -> None:
             try:
@@ -251,10 +258,11 @@ class AioApp(tk.Tk):
                 entries = module.load_latest_successful_tags(report_root)
                 plans = module.make_plans(entries, library_root)
                 workable = [plan for plan in plans if plan.state in {"ready", "recovery"}]
-                elapsed = time.monotonic() - self.last_move_at
+                elapsed = time.monotonic() - last_move_at
                 due_batch = batch is not None and len(workable) >= batch
                 due_time = seconds is not None and bool(workable) and elapsed >= seconds
-                self.events.put(("checked", (reason, library_root, workable, due_batch, due_time, elapsed, seconds, force)))
+                self.events.put(("checked", (reason, library_root, workable, due_batch, due_time, elapsed, seconds,
+                                             revision, settings, enabled)))
             except Exception as exc:
                 self.events.put(("check_error", str(exc)))
 
@@ -281,10 +289,20 @@ class AioApp(tk.Tk):
             while True:
                 kind, payload = self.events.get_nowait()
                 if kind == "checked":
-                    reason, library_root, workable, due_batch, due_time, elapsed, seconds, force = payload
+                    (reason, library_root, workable, due_batch, due_time, elapsed, seconds,
+                     revision, settings, enabled) = payload
                     self.auto_busy = False
+                    if revision != self.monitor_revision:
+                        continue
+                    if settings != self._config_data():
+                        self.condition_var.set("归档设置已更改，本次检查结果已失效。")
+                        continue
                     elapsed_minutes = elapsed / 60
-                    if due_batch or due_time:
+                    if not enabled or not self.auto_enabled.get():
+                        message = f"可归档 {len(workable)} 张，自动归档未开启，仅检查。"
+                        self.condition_var.set(message)
+                        self._write_log(message)
+                    elif due_batch or due_time:
                         triggers = "、".join(filter(None, ["数量条件" if due_batch else "", "时间条件" if due_time else ""]))
                         self._write_log(f"{reason}：发现 {len(workable)} 张可归档图片，满足{triggers}。")
                         self.auto_busy = True
@@ -321,8 +339,13 @@ class AioApp(tk.Tk):
                     failed = result.get("delete_failed", [])
                     self.condition_var.set(f"自动归档完成：已移动 {moved} 张")
                     self._write_log(f"自动安全归档完成：已移动 {moved} 张；删除失败 {len(failed)} 张。")
+                    if result.get("csv_error"):
+                        self.condition_var.set(f"已移动 {moved} 张，数据库或 CSV 同步未完成")
+                        self._write_log(result["csv_error"])
+                        messagebox.showwarning("归档同步未完成", result["csv_error"])
                     if failed:
-                        messagebox.showwarning("自动归档有待处理项目", f"已移动 {moved} 张，但有 {len(failed)} 张原图未能删除；安全副本和记录均已保留。")
+                        details = "\n".join(f"{plan.entry.source.name}：{error}" for plan, error in failed[:5])
+                        messagebox.showwarning("自动归档有待处理项目", f"已移动 {moved} 张，未删除原图 {len(failed)} 张。请检查原图与副本。\n{details}")
                 elif kind == "check_error":
                     self.auto_busy = False
                     self.condition_var.set(f"检查失败：{payload}")

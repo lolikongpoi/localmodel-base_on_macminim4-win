@@ -60,6 +60,8 @@ class MacTagApp(tk.Tk):
         self.paused_at: float | None = None
         self.paused_seconds = 0.0
         self.last_eta_seconds: float | None = None
+        self.eta_sample_elapsed = 0.0
+        self.preparing = False
         self.last_time_limit_seconds: float | None = None
         self._build_ui()
         self.after(100, self._poll_events)
@@ -287,7 +289,7 @@ class MacTagApp(tk.Tk):
         if self.busy:
             return
         folder = Path(self.folder_var.get().strip())
-        if not folder.is_dir():
+        if not self.folder_var.get().strip() or not folder.is_dir():
             messagebox.showerror("无法统计", "请选择有效的图片文件夹")
             return
         recursive = self.recursive_var.get()
@@ -308,15 +310,19 @@ class MacTagApp(tk.Tk):
             return
         folder = Path(self.folder_var.get().strip())
         output = Path(self.output_var.get().strip())
-        if not folder.is_dir():
+        if not self.folder_var.get().strip() or not folder.is_dir():
             messagebox.showerror("无法检查", "请选择有效的图片文件夹")
             return
+        if not self.output_var.get().strip():
+            messagebox.showerror("无法检查", "请选择报告保存位置")
+            return
+        recursive = self.recursive_var.get()
         self.completed_check_button.configure(state="disabled")
         self.tag_check_var.set("正在检查…")
 
         def worker() -> None:
             try:
-                paths = scan_images(folder, self.recursive_var.get())
+                paths = scan_images(folder, recursive)
                 completed = find_completed_tag_sources(output)
                 done = sum(normalize_source_path(path) in completed for path in paths)
                 self.events.put(("completed_check", (len(paths), done)))
@@ -383,36 +389,64 @@ class MacTagApp(tk.Tk):
         return {str(size) for size in range(1, MAX_BATCH_SIZE + 1)}
 
     def _start_tagging(self) -> None:
+        if self.busy:
+            return
         try:
             folder = Path(self.folder_var.get().strip())
             output = Path(self.output_var.get().strip())
-            if not folder.is_dir():
+            if not self.folder_var.get().strip() or not folder.is_dir():
                 raise ValueError("请选择有效的图片文件夹")
-            if not str(output):
+            if not self.output_var.get().strip():
                 raise ValueError("请选择报告保存位置")
             service = self._service()
             batch_size = int(self.batch_size_var.get())
-            paths = scan_images(folder, self.recursive_var.get())
-            if not paths:
-                raise ValueError("此文件夹中没有支持的图片")
+            recursive = self.recursive_var.get()
+            skip_completed = self.skip_completed_var.get()
             limit = self._positive_number(self.limit_var.get(), "最多处理图片数", integer=True)
             duration_minutes = self._positive_number(self.duration_var.get(), "最长运行时间")
-            completed_count = 0
-            if self.skip_completed_var.get():
-                completed = find_completed_tag_sources(output)
-                original_count = len(paths)
-                paths = [path for path in paths if normalize_source_path(path) not in completed]
-                completed_count = original_count - len(paths)
-            if limit is not None:
-                paths = paths[:int(limit)]
-            if not paths:
-                if completed_count:
-                    raise ValueError("扫描范围内的图片都已有成功 Tag 记录。可取消“跳过已完成 Tag 的图片”后重新处理。")
-                raise ValueError("没有可处理的图片")
         except Exception as exc:
             messagebox.showerror("无法开始", str(exc))
             return
         self.cancel_event.clear()
+        self.preparing = True
+        self._set_busy(True)
+        self.pause_button.configure(state="disabled")
+        self.status_var.set("正在扫描图片并核对已有报告，可点击停止……")
+
+        def prepare() -> None:
+            cancelled = self.cancel_event.is_set
+            try:
+                paths = scan_images(folder, recursive, cancelled=cancelled)
+                completed_count = 0
+                if paths and skip_completed and not cancelled():
+                    completed = find_completed_tag_sources(output, cancelled=cancelled)
+                    original_count = len(paths)
+                    pending = []
+                    for path in paths:
+                        if cancelled():
+                            break
+                        if normalize_source_path(path) not in completed:
+                            pending.append(path)
+                    paths = pending
+                    completed_count = original_count - len(paths)
+                if limit is not None:
+                    paths = paths[:int(limit)]
+                if not paths and not cancelled():
+                    if completed_count:
+                        raise ValueError("扫描范围内的图片都已有成功 Tag 记录。可取消“跳过已完成 Tag 的图片”后重新处理。")
+                    raise ValueError("此文件夹中没有支持的图片")
+                self.events.put(("prepared", (service, folder, output, paths, batch_size, limit, duration_minutes, completed_count)))
+            except Exception as exc:
+                self.events.put(("error", str(exc)))
+
+        threading.Thread(target=prepare, daemon=True).start()
+
+    def _begin_tagging(self, service, folder, output, paths, batch_size, limit, duration_minutes, completed_count):
+        self.preparing = False
+        if self.cancel_event.is_set():
+            self._set_busy(False)
+            self.status_var.set("扫描已停止，未提交图片。")
+            return
         self.batch_notice_var.set("")
         self.pause_event.set()
         self.records = []
@@ -425,8 +459,7 @@ class MacTagApp(tk.Tk):
         self.elapsed_var.set("已用时间：00:00:00")
         self.finish_time_var.set("预计完成：等待首张图片")
         self.progress.configure(maximum=len(paths), value=0)
-        for item in self.table.get_children():
-            self.table.delete(item)
+        self.table.delete(*self.table.get_children())
         self._set_busy(True)
         detail = []
         if limit is not None:
@@ -514,7 +547,7 @@ class MacTagApp(tk.Tk):
 
     def _cancel(self) -> None:
         self.cancel_event.set()
-        self.status_var.set("收到停止请求：当前批次完成后结束；已完成结果已即时保存。")
+        self.status_var.set("正在停止扫描……" if self.preparing else "收到停止请求：当前批次完成后结束；已完成结果已即时保存。")
         self.cancel_button.configure(state="disabled")
 
     def _toggle_pause(self) -> None:
@@ -574,17 +607,26 @@ class MacTagApp(tk.Tk):
         current_pause = now - self.paused_at if self.paused_at is not None else 0.0
         return max(0.0, now - self.started_at - self.paused_seconds - current_pause)
 
+    def _stop_clock(self) -> None:
+        if self.started_at:
+            elapsed = self._active_elapsed_seconds()
+            self.elapsed_var.set(f"已用时间：{format_duration(elapsed).replace('约 ', '')}")
+            self.started_at = 0.0
+            self.last_eta_seconds = None
+            self.finish_time_var.set("预计完成：已结束")
+
     def _update_clock(self) -> None:
         if self.started_at:
             elapsed = self._active_elapsed_seconds()
             self.elapsed_var.set(f"已用时间：{format_duration(elapsed).replace('约 ', '')}")
+            remaining = max(0.0, (self.last_eta_seconds or 0) - (elapsed - self.eta_sample_elapsed))
             if self.busy and self.paused_at is not None:
                 if self.last_eta_seconds is None:
                     self.finish_time_var.set("预计完成：已暂停，恢复后计算")
                 else:
-                    self.finish_time_var.set(f"预计完成：已暂停，恢复后约 {format_duration(self.last_eta_seconds)}")
+                    self.finish_time_var.set(f"预计完成：已暂停，恢复后约 {format_duration(remaining)}")
             elif self.busy and self.last_eta_seconds is not None:
-                finish_at = datetime.now().timestamp() + self.last_eta_seconds
+                finish_at = datetime.now().timestamp() + remaining
                 self.finish_time_var.set(
                     f"预计完成：{datetime.fromtimestamp(finish_at).strftime('%Y-%m-%d %H:%M:%S')}"
                 )
@@ -594,7 +636,9 @@ class MacTagApp(tk.Tk):
         try:
             while True:
                 kind, payload = self.events.get_nowait()
-                if kind == "health":
+                if kind == "prepared":
+                    self._begin_tagging(*payload)
+                elif kind == "health":
                     self._set_busy(False)
                     health = payload
                     self.status_var.set(f"联通成功：模型 {health.get('model', '未知')}。")
@@ -632,6 +676,7 @@ class MacTagApp(tk.Tk):
                     self._add_record(record)
                     self.progress.configure(value=index)
                     self.last_eta_seconds = eta
+                    self.eta_sample_elapsed = self._active_elapsed_seconds()
                     self.status_var.set(f"已完成 {index}/{total}；剩余时间 {format_duration(eta)}。")
                 elif kind == "folder_count":
                     if not self.busy:
@@ -665,12 +710,14 @@ class MacTagApp(tk.Tk):
                         self.paused_seconds += time.monotonic() - self.paused_at
                         self.paused_at = None
                     self._set_busy(False)
-                    self.last_eta_seconds = 0.0
+                    self._stop_clock()
                     self.finish_time_var.set(f"预计完成：已于 {datetime.now().strftime('%Y-%m-%d %H:%M:%S')} 结束")
                     reason_text = {"completed": "处理完成", "user_stop": "已手动停止", "time_limit": "已达到运行时间上限"}.get(reason, str(reason))
                     self.status_var.set(f"{reason_text}：{completed}/{total} 张。报告已保存至 {run_dir}")
                     messagebox.showinfo("处理结束", f"{reason_text}。\n已处理 {completed}/{total} 张图片。\n报告目录：\n{run_dir}")
                 elif kind == "error":
+                    self.preparing = False
+                    self._stop_clock()
                     if self.paused_at is not None:
                         self.paused_seconds += time.monotonic() - self.paused_at
                         self.paused_at = None

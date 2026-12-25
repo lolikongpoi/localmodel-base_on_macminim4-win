@@ -42,12 +42,16 @@ def friendly_error(status: int | None, details: str = "") -> str:
     return f"服务返回 HTTP {status}。"
 
 
-def scan_images(folder: Path, recursive: bool = True) -> list[Path]:
+def scan_images(folder: Path, recursive: bool = True, *, cancelled: Callable[[], bool] | None = None) -> list[Path]:
     iterator: Iterable[Path] = folder.rglob("*") if recursive else folder.iterdir()
-    return sorted(
-        (item for item in iterator if item.is_file() and item.suffix.lower() in IMAGE_EXTENSIONS),
-        key=lambda item: str(item).lower(),
-    )
+    paths = []
+    for item in iterator:
+        if cancelled and cancelled():
+            return []
+        if item.suffix.lower() in IMAGE_EXTENSIONS and item.is_file():
+            paths.append(item)
+    paths.sort(key=lambda item: str(item).lower())
+    return paths
 
 
 def normalize_source_path(path: str | Path) -> str:
@@ -55,7 +59,7 @@ def normalize_source_path(path: str | Path) -> str:
     return os.path.normcase(os.path.abspath(os.path.normpath(str(path))))
 
 
-def find_completed_tag_sources(report_root: Path) -> set[str]:
+def find_completed_tag_sources(report_root: Path, *, cancelled: Callable[[], bool] | None = None) -> set[str]:
     """读取已有报告中的成功项；不完整运行目录也会被识别，避免重复提交。"""
     if not report_root.is_dir():
         return set()
@@ -64,6 +68,8 @@ def find_completed_tag_sources(report_root: Path) -> set[str]:
         try:
             with csv_path.open("r", encoding="utf-8-sig", newline="") as handle:
                 for row in csv.DictReader(handle):
+                    if cancelled and cancelled():
+                        return set()
                     source = (row.get("source") or "").strip()
                     if source and (row.get("status") or "").strip().lower() == "success":
                         completed.add(normalize_source_path(source))
@@ -193,8 +199,13 @@ class IncrementalReportWriter:
     """每张图片完成后立即落盘，避免长任务中断时丢失已完成结果。"""
 
     def __init__(self, output_root: Path, source_folder: Path, service_url: str):
-        self.run_dir = output_root / datetime.now().strftime("%Y%m%d_%H%M%S")
-        self.run_dir.mkdir(parents=True, exist_ok=True)
+        stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        self.run_dir = output_root / stamp
+        try:
+            self.run_dir.mkdir(parents=True, exist_ok=False)
+        except FileExistsError:
+            self.run_dir = output_root / f"{stamp}_{uuid.uuid4().hex}"
+            self.run_dir.mkdir()
         self.source_folder = source_folder
         self.service_url = service_url
         self.jsonl_path = self.run_dir / "image_tags.jsonl"
@@ -292,6 +303,8 @@ def tag_with_single_retry(service: MacTagService, path: Path) -> TagRecord:
             response = service.tag(path)
             return record_from_response(path, response, time.monotonic() - started)
         except TagServiceError as exc:
+            if exc.status == 401:
+                raise
             can_retry = attempt == 0 and (exc.status == 502 or exc.status is None)
             if can_retry:
                 time.sleep(1.5)
@@ -336,6 +349,8 @@ def tag_batch_records(service: MacTagService, paths: list[Path]) -> Iterable[Tag
     for path, item in zip(paths, items):
         if item["status"] == "success":
             yield record_from_response(path, item["result"], elapsed)
+        elif item.get("status_code") == 401:
+            raise TagServiceError(401, friendly_error(401))
         elif item.get("status_code") == 502:
             yield tag_with_single_retry(service, path)
         else:
