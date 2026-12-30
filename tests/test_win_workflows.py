@@ -56,7 +56,7 @@ class WorkflowTest(unittest.TestCase):
             (True, True, 0, False, True),
         ]:
             with self.subTest(enabled=enabled, current=current, revision=revision, changed=changed):
-                app = Mock(events=queue.Queue(), auto_busy=False, monitor_revision=0, last_move_at=0)
+                app = Mock(events=queue.Queue(), auto_busy=False, monitor_revision=0, last_move_at=0, retry_after={})
                 app.auto_enabled.get.return_value = enabled
                 app._auto_settings.return_value = (self.reports, self.library, 1, None)
                 app._config_data.return_value = {"count": 1}
@@ -71,6 +71,69 @@ class WorkflowTest(unittest.TestCase):
                 aio.AioApp._poll_events(app)
                 self.assertEqual(app._start_auto_move.called, expected)
                 self.assertEqual(app.auto_busy, expected)
+
+    def test_aio_failure_does_not_block_following_batches(self):
+        app = Mock(events=queue.Queue(), archive_module=move, auto_busy=False,
+                   monitor_revision=0, last_move_at=0, retry_after={}, next_check_at=0)
+        app.auto_enabled.get.return_value = True
+        app._auto_settings.return_value = self.reports, self.library, 1, None
+        app._start_auto_move.side_effect = lambda *args: aio.AioApp._start_auto_move(app, *args)
+
+        def check(reason="定时检查"):
+            aio.AioApp._start_check(app, reason)
+            while app.auto_busy:
+                event = app.events.get(timeout=5)
+                # Process in FIFO order even when several progress messages arrive together.
+                with patch.object(app.events, "get_nowait", side_effect=[event, queue.Empty]):
+                    aio.AioApp._poll_events(app)
+
+        def add_image(name):
+            self.source = self.folder / name
+            self.source.write_bytes(b"good")
+            self.report()
+            return self.source
+
+        bad = self.source
+        self.report()
+        good = add_image("good.jpg")
+        verify = move.verify_copy
+
+        def verify_some(source, destination):
+            if source == bad:
+                raise move.TransferError("simulated verification failure")
+            return verify(source, destination)
+
+        with patch.object(aio, "messagebox") as dialogs:
+            with patch.object(move, "verify_copy", side_effect=verify_some):
+                check()
+                self.assertTrue(bad.is_file())
+                self.assertFalse(good.exists())
+                self.assertIn((self.library, bad), app.retry_after)
+                check()
+                self.assertEqual(app._start_auto_move.call_count, 1)
+                check("手动检查")  # all failed
+                self.assertEqual(app._start_auto_move.call_count, 2)
+                self.assertEqual(app.next_check_at, 0)
+                following = add_image("following.jpg")
+                check()
+                self.assertFalse(following.exists())
+                self.assertTrue(bad.is_file())
+            app.retry_after[self.library, bad] = 0
+            check()
+            self.assertFalse(bad.exists())
+            self.assertFalse(dialogs.mock_calls)
+        self.assertEqual(len(move.read_database_rows(move.database_path(self.library))), 3)
+
+    def test_aio_batch_error_waits_without_dialog(self):
+        app = Mock(events=queue.Queue(), auto_busy=True)
+        app.events.put(("move_error", "database unavailable"))
+        with patch.object(aio, "messagebox") as dialogs, patch.object(aio.time, "monotonic", return_value=100):
+            aio.AioApp._poll_events(app)
+            self.assertFalse(app.auto_busy)
+            self.assertEqual(app.next_check_at, 160)
+            aio.AioApp._monitor_tick(app)
+            app._start_check.assert_not_called()
+            self.assertFalse(dialogs.mock_calls)
 
     def test_same_second_reports_do_not_overwrite(self):
         with patch.object(client, "datetime", wraps=client.datetime) as clock:

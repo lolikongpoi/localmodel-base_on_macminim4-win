@@ -34,6 +34,8 @@ MAC_DIR = workflow_dir("通过mac识别", "tagging_by_mac")
 PREPROCESS_DIR = workflow_dir("图片预处理", "preprocessing")
 MOVE_DIR = workflow_dir("移动文件", "moving")
 CONFIG_PATH = AIO_DIR / "aio_config.json"
+FILE_RETRY_SECONDS = 600
+BATCH_RETRY_SECONDS = 60
 
 
 def load_archive_module() -> ModuleType:
@@ -60,6 +62,8 @@ class AioApp(tk.Tk):
         self.archive_module: ModuleType | None = None
         self.auto_busy = False
         self.monitor_revision = 0
+        self.retry_after: dict[tuple[Path, Path], float] = {}
+        self.next_check_at = 0.0
         self.last_move_at = time.monotonic()
         self.monitor_started_at = time.monotonic()
         self._build_ui()
@@ -204,11 +208,13 @@ class AioApp(tk.Tk):
         warning = (
             "开启后，当满足数量或等待时间条件时，控制中心会调用现有“图片 Tag 安全归档”的原有安全流程。\n\n"
             "流程仍是：完整复制 → SHA-256 校验 → 写入标签数据库 → 删除已验证原图。\n"
-            "复制或校验有任何失败时，不会删除原图。\n\n是否开启？"
+            "复制或校验失败的图片会自动跳过，保留原图。其余校验通过的图片继续归档并删除原图。\n"
+            "失败项 10 分钟后重新参与检查，也可点击“现在检查一次”提前检查。\n\n是否开启？"
         )
         if not messagebox.askyesno("确认开启自动归档", warning, icon="warning"):
             return
         self.auto_enabled.set(True)
+        self.next_check_at = 0.0
         self.monitor_revision += 1
         self.auto_button.configure(text="暂停自动归档")
         self.last_move_at = time.monotonic()
@@ -229,7 +235,7 @@ class AioApp(tk.Tk):
         self._start_check("手动检查")
 
     def _monitor_tick(self) -> None:
-        if self.auto_enabled.get() and not self.auto_busy:
+        if self.auto_enabled.get() and not self.auto_busy and time.monotonic() >= self.next_check_at:
             self._start_check("定时检查")
         self.after(1000, self._monitor_tick)
 
@@ -250,6 +256,9 @@ class AioApp(tk.Tk):
         settings = self._config_data()
         enabled = self.auto_enabled.get()
         last_move_at = self.last_move_at
+        now = time.monotonic()
+        self.retry_after = {key: deadline for key, deadline in self.retry_after.items() if deadline > now}
+        deferred = set(self.retry_after) if reason != "手动检查" else set()
 
         def worker() -> None:
             try:
@@ -258,11 +267,15 @@ class AioApp(tk.Tk):
                 entries = module.load_latest_successful_tags(report_root)
                 plans = module.make_plans(entries, library_root)
                 workable = [plan for plan in plans if plan.state in {"ready", "recovery"}]
+                before = len(workable)
+                if deferred:
+                    workable = [plan for plan in workable if (library_root, plan.entry.source) not in deferred]
+                waiting = before - len(workable)
                 elapsed = time.monotonic() - last_move_at
                 due_batch = batch is not None and len(workable) >= batch
                 due_time = seconds is not None and bool(workable) and elapsed >= seconds
                 self.events.put(("checked", (reason, library_root, workable, due_batch, due_time, elapsed, seconds,
-                                             revision, settings, enabled)))
+                                             revision, settings, enabled, waiting)))
             except Exception as exc:
                 self.events.put(("check_error", str(exc)))
 
@@ -273,12 +286,27 @@ class AioApp(tk.Tk):
         self.condition_var.set(f"正在安全移动 {len(plans)} 张图片…")
 
         def worker() -> None:
+            skipped = []
+
+            def skip_failed(failures) -> bool:
+                skipped.extend(failures)
+                return True
+
             try:
-                assert self.archive_module is not None
-                result = self.archive_module.execute_safe_move(
-                    plans, library_root, lambda kind, payload: self.events.put(("move_progress", (kind, payload)))
-                )
-                self.events.put(("move_finished", result))
+                module = self.archive_module
+                assert module is not None
+                try:
+                    result = module.execute_safe_move(
+                        plans, library_root,
+                        lambda kind, payload: self.events.put(("move_progress", (kind, payload))),
+                        decide_copy_failures=skip_failed,
+                    )
+                except module.TransferError:
+                    # 独立程序在全部校验失败时会中止，AIO 将这批记为全部跳过。
+                    if not skipped or len(skipped) != len(plans):
+                        raise
+                    result = {"moved": 0, "copy_failures": skipped}
+                self.events.put(("move_finished", (library_root, result)))
             except Exception as exc:
                 self.events.put(("move_error", str(exc)))
 
@@ -290,7 +318,7 @@ class AioApp(tk.Tk):
                 kind, payload = self.events.get_nowait()
                 if kind == "checked":
                     (reason, library_root, workable, due_batch, due_time, elapsed, seconds,
-                     revision, settings, enabled) = payload
+                     revision, settings, enabled, waiting) = payload
                     self.auto_busy = False
                     if revision != self.monitor_revision:
                         continue
@@ -306,12 +334,16 @@ class AioApp(tk.Tk):
                         triggers = "、".join(filter(None, ["数量条件" if due_batch else "", "时间条件" if due_time else ""]))
                         self._write_log(f"{reason}：发现 {len(workable)} 张可归档图片，满足{triggers}。")
                         self.auto_busy = True
+                        if reason == "手动检查" and self.retry_after:
+                            for plan in workable:
+                                self.retry_after.pop((library_root, plan.entry.source), None)
                         self._start_auto_move(library_root, workable)
                     else:
                         remaining = ""
                         if seconds is not None:
                             remaining = f"；距时间条件约 {max(0, seconds - elapsed) / 60:.1f} 分钟"
-                        self.condition_var.set(f"可归档 {len(workable)} 张，已等待 {elapsed_minutes:.1f} 分钟{remaining}")
+                        deferred_text = f"，失败待重试 {waiting} 张" if waiting else ""
+                        self.condition_var.set(f"可归档 {len(workable)} 张{deferred_text}，已等待 {elapsed_minutes:.1f} 分钟{remaining}")
                         if reason == "手动检查":
                             self._write_log(f"手动检查：可归档 {len(workable)} 张，当前未触发自动移动。")
                 elif kind == "move_progress":
@@ -327,34 +359,44 @@ class AioApp(tk.Tk):
                     elif phase == "copy_failures":
                         failures, verified, total = data
                         self.condition_var.set(f"复制校验通过 {verified}/{total} 张，失败 {len(failures)} 张")
-                        self._write_log(f"复制或校验失败 {len(failures)} 张，本批无法自动继续。")
+                        self._write_log(f"自动跳过复制或校验失败的 {len(failures)} 张，保留原图。通过校验 {verified} 张。")
                         for failure in failures[:5]:
-                            self._write_log(f"{failure.plan.entry.source.name}：{failure.error}")
+                            self._write_log(f"{failure.plan.entry.source}：{failure.error}")
                 elif kind == "move_finished":
                     self.auto_busy = False
-                    self.last_move_at = time.monotonic()
-                    self.monitor_started_at = self.last_move_at
-                    result = payload
+                    library_root, result = payload
+                    now = time.monotonic()
                     moved = result.get("moved", 0)
+                    if moved:
+                        self.last_move_at = now
+                        self.monitor_started_at = now
+                    skipped = result.get("copy_failures", [])
                     failed = result.get("delete_failed", [])
-                    self.condition_var.set(f"自动归档完成：已移动 {moved} 张")
-                    self._write_log(f"自动安全归档完成：已移动 {moved} 张；删除失败 {len(failed)} 张。")
+                    for failure in skipped:
+                        self.retry_after[library_root, failure.plan.entry.source] = now + FILE_RETRY_SECONDS
+                    for plan, error in failed:
+                        self.retry_after[library_root, plan.entry.source] = now + FILE_RETRY_SECONDS
+                    summary = f"自动归档结束：已移动 {moved} 张，跳过 {len(skipped)} 张，原图未删除 {len(failed)} 张"
+                    if skipped or failed:
+                        summary += "。失败项 10 分钟后重新参与检查"
+                    self.condition_var.set(summary)
+                    self._write_log(summary)
                     if result.get("csv_error"):
                         self.condition_var.set(f"已移动 {moved} 张，数据库或 CSV 同步未完成")
                         self._write_log(result["csv_error"])
-                        messagebox.showwarning("归档同步未完成", result["csv_error"])
-                    if failed:
-                        details = "\n".join(f"{plan.entry.source.name}：{error}" for plan, error in failed[:5])
-                        messagebox.showwarning("自动归档有待处理项目", f"已移动 {moved} 张，未删除原图 {len(failed)} 张。请检查原图与副本。\n{details}")
+                    for plan, error in failed[:5]:
+                        self._write_log(f"未删除原图 {plan.entry.source}：{error}")
                 elif kind == "check_error":
                     self.auto_busy = False
+                    self.next_check_at = time.monotonic() + BATCH_RETRY_SECONDS
                     self.condition_var.set(f"检查失败：{payload}")
                     self._write_log(f"自动归档检查失败：{payload}")
                 elif kind == "move_error":
                     self.auto_busy = False
-                    self.condition_var.set(f"自动归档未完成：{payload}")
-                    self._write_log(f"自动归档未完成：{payload}")
-                    messagebox.showerror("自动归档未完成", f"{payload}\n\n原图在复制/校验失败时不会被删除。")
+                    self.next_check_at = time.monotonic() + BATCH_RETRY_SECONDS
+                    message = f"自动归档未完成，监控开启时 60 秒后重新检查。{payload}"
+                    self.condition_var.set(message)
+                    self._write_log(message)
         except queue.Empty:
             pass
         finally:
