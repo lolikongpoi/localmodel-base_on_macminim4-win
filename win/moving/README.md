@@ -43,7 +43,7 @@ py -3 -m venv .venv
 
 ## 使用方法
 
-1. 启动程序，填写或选择 Tag 报告目录。默认位置为 `win\mac_tag_reports`；若报告位于其他位置，请直接在界面中选择。
+1. 启动程序，核对 Tag 报告目录。默认使用相邻识别客户端的 `mac_tag_reports`（`win\tagging_by_mac\mac_tag_reports` 或 `通过mac识别\mac_tag_reports`）。如果客户端报告目录尚未创建，且上级目录已有 `mac_tag_reports`，会沿用旧位置。也可在界面中手动选择。
 2. 填写目标图片库，例如 `G:\image`。
 3. 点击“扫描并生成计划”，检查可移动、原图缺失或目标冲突的数量。
 4. 点击“安全移动：复制后删除原图”，确认后开始执行。

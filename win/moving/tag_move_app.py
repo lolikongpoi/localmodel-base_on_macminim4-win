@@ -21,6 +21,13 @@ from tkinter import filedialog, messagebox, ttk
 
 PROJECT_DIR = Path(__file__).resolve().parent
 DEFAULT_REPORT_ROOT = PROJECT_DIR.parent / "mac_tag_reports"
+for client_name in ("通过mac识别", "tagging_by_mac"):
+    client_dir = PROJECT_DIR.parent / client_name
+    if client_dir.is_dir():
+        client_reports = client_dir / "mac_tag_reports"
+        if client_reports.is_dir() or not DEFAULT_REPORT_ROOT.is_dir():
+            DEFAULT_REPORT_ROOT = client_reports
+        break
 DEFAULT_LIBRARY_ROOT = Path(r"G:\image")
 DATABASE_NAME = "image_tags.db"
 CSV_NAME = "image_tags.csv"

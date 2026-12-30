@@ -22,7 +22,7 @@
 
 结果列表带滚动条，并只保留最近 500 条记录，避免长任务把下方列表占满或拖慢界面。
 
-启动文件内部只使用 ASCII 字符，避免 Windows 批处理对 UTF-8 中文内容的解析问题；它会优先复用上一级“本地识别”已安装的 Python 环境。
+启动脚本只使用 ASCII 字符，优先使用上一级目录中的 `.venv`，找不到时使用本目录中的 `.venv`。
 
 目录中的 `tcl_runtime` 是随工具提供的 Tk 图形界面运行时资源，用于兼容本机 Python 的 Tcl 版本差异；请不要删除它。
 
@@ -45,5 +45,5 @@
 
 ```powershell
 .\.venv\Scripts\python.exe .\qq_cache_preclassifier.py "C:\…\Image\Group2" --action preview
-.\.venv\Scripts\python.exe .\qq_cache_preclassifier.py "C:\…\Image\Group2" --action copy --output "F:\分类\本地识别\图片预处理\分类结果"
+.\.venv\Scripts\python.exe .\qq_cache_preclassifier.py "C:\…\Image\Group2" --action copy --output ".\分类结果"
 ```
